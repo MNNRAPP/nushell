@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 use itertools::Itertools;
 use nu_engine::command_prelude::*;
-use serde::de::Deserialize;
+use serde::de::DeserializeSeed;
 
 #[derive(Clone)]
 pub struct FromYaml;
@@ -184,17 +184,198 @@ fn convert_yaml_value_to_nu_value(
     })
 }
 
+/// Budget units allowed beyond what the input text itself can account for, so that small
+/// documents may still use anchors and aliases normally.
+const YAML_EXPANSION_ALLOWANCE: usize = 100_000;
+
+/// serde_yaml replays the anchored events every time an alias is used, so a tiny document can
+/// describe an enormous tree. Every value built here (including those produced by alias replay)
+/// is charged one unit plus the byte length of any string or tag, and deserialization fails as
+/// soon as the shared budget runs out, before the oversized tree is allocated.
+#[derive(Clone, Copy)]
+struct BudgetedYamlValue<'a> {
+    remaining: &'a std::cell::Cell<usize>,
+}
+
+impl BudgetedYamlValue<'_> {
+    fn charge<E: serde::de::Error>(&self, units: usize) -> Result<(), E> {
+        match self.remaining.get().checked_sub(units.saturating_add(1)) {
+            Some(left) => {
+                self.remaining.set(left);
+                Ok(())
+            }
+            None => {
+                self.remaining.set(0);
+                Err(E::custom(
+                    "document expands to far more data than its size allows (too many or too large aliases)",
+                ))
+            }
+        }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BudgetedYamlValue<'_> {
+    type Value = serde_yaml::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BudgetedYamlValue<'_> {
+    type Value = serde_yaml::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, b: bool) -> Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Bool(b))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, i: i64) -> Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Number(i.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, u: u64) -> Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Number(u.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, f: f64) -> Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Number(f.into()))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        self.charge(s.len())?;
+        Ok(serde_yaml::Value::String(s.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
+        self.charge(s.len())?;
+        Ok(serde_yaml::Value::String(s))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Null)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.charge(0)?;
+        Ok(serde_yaml::Value::Null)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        serde::de::DeserializeSeed::deserialize(self, deserializer)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        self.charge(0)?;
+        let mut sequence = serde_yaml::Sequence::new();
+        while let Some(element) = seq.next_element_seed(self)? {
+            sequence.push(element);
+        }
+        Ok(serde_yaml::Value::Sequence(sequence))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        self.charge(0)?;
+        let mut mapping = serde_yaml::Mapping::new();
+        while let Some(key) = map.next_key_seed(self)? {
+            if mapping.contains_key(&key) {
+                let which = match &key {
+                    serde_yaml::Value::Null => "with null key".to_string(),
+                    serde_yaml::Value::Bool(b) => format!("with key `{b}`"),
+                    serde_yaml::Value::Number(n) => format!("with key {n}"),
+                    serde_yaml::Value::String(s) => format!("with key {s:?}"),
+                    _ => "in YAML map".to_string(),
+                };
+                return Err(serde::de::Error::custom(format_args!(
+                    "duplicate entry {which}"
+                )));
+            }
+            let value = map.next_value_seed(self)?;
+            mapping.insert(key, value);
+        }
+        Ok(serde_yaml::Value::Mapping(mapping))
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        use serde::de::VariantAccess;
+
+        let (tag, contents) = data.variant_seed(BudgetedYamlTag(self))?;
+        let value = contents.newtype_variant_seed(self)?;
+        Ok(serde_yaml::Value::Tagged(Box::new(
+            serde_yaml::value::TaggedValue { tag, value },
+        )))
+    }
+}
+
+struct BudgetedYamlTag<'a>(BudgetedYamlValue<'a>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for BudgetedYamlTag<'_> {
+    type Value = serde_yaml::value::Tag;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_string(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BudgetedYamlTag<'_> {
+    type Value = serde_yaml::value::Tag;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a YAML tag string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        self.visit_string(s.to_owned())
+    }
+
+    fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
+        if s.is_empty() {
+            return Err(E::custom("empty YAML tag is not allowed"));
+        }
+        self.0.charge(s.len())?;
+        Ok(serde_yaml::value::Tag::new(s))
+    }
+}
+
 pub fn from_yaml_string_to_value(s: &str, span: Span, val_span: Span) -> Result<Value, ShellError> {
     let mut documents = vec![];
+    // Text in the input can never yield more than about two budget units per byte, so this
+    // only constrains growth that comes from alias replay.
+    let remaining = std::cell::Cell::new(
+        s.len()
+            .saturating_mul(2)
+            .saturating_add(YAML_EXPANSION_ALLOWANCE),
+    );
+    let seed = BudgetedYamlValue {
+        remaining: &remaining,
+    };
 
     for document in serde_yaml::Deserializer::from_str(s) {
         let v: serde_yaml::Value =
-            serde_yaml::Value::deserialize(document).map_err(|x| ShellError::UnsupportedInput {
-                msg: format!("Could not load YAML: {x}"),
-                input: "value originates from here".into(),
-                msg_span: span,
-                input_span: val_span,
-            })?;
+            seed.deserialize(document)
+                .map_err(|x| ShellError::UnsupportedInput {
+                    msg: format!("Could not load YAML: {x}"),
+                    input: "value originates from here".into(),
+                    msg_span: span,
+                    input_span: val_span,
+                })?;
         documents.push(convert_yaml_value_to_nu_value(&v, span, val_span)?);
     }
 
@@ -249,6 +430,7 @@ mod test {
     use super::*;
     use nu_cmd_lang::eval_pipeline_without_terminal_expression;
     use nu_protocol::Config;
+    use serde::de::Deserialize;
 
     #[test]
     fn test_problematic_yaml() {
