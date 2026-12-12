@@ -1,0 +1,4 @@
+#!/bin/bash
+# The packaging script updates apt before it selects a target. Those packages
+# are not the toolchain under test.
+exit 0
