@@ -7,6 +7,9 @@ pub use to::ToStyle;
 pub use to::to_nuon;
 
 #[cfg(test)]
+mod nesting_limit;
+
+#[cfg(test)]
 mod tests {
     use chrono::DateTime;
     use nu_protocol::{

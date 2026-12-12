@@ -5,6 +5,8 @@ mod json;
 mod msgpack;
 mod msgpackz;
 mod nuon;
+#[cfg(test)]
+mod nuon_nesting;
 mod ods;
 mod ssv;
 mod toml;
