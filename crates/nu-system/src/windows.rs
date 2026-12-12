@@ -1065,3 +1065,332 @@ impl ProcessInfo {
         self.memory_info.private_usage
     }
 }
+
+#[cfg(test)]
+mod env_region_limits {
+    use super::{collect_proc, get_handle, get_process_params, get_region_size};
+    use ntapi::ntrtl::RTL_USER_PROCESS_PARAMETERS;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use std::{mem::offset_of, ptr, thread};
+    use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+    use windows::Win32::System::Threading::{GetCurrentProcess, PEB, PROCESS_BASIC_INFORMATION};
+
+    /// Largest environment copy `ps` may commit for one process.
+    /// A few megabytes covers a real command line and environment.
+    const MAX_ENV_COPY: usize = 8 * 1024 * 1024;
+    const RESERVED_REGION: usize = 32 * 1024 * 1024;
+    /// Larger than the commit charge Wine and Windows will give this process.
+    const UNCOMMITABLE_REGION: usize = 64 << 30;
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static MAX_ALLOC: AtomicUsize = AtomicUsize::new(0);
+
+    struct TrackingAllocator;
+
+    unsafe impl GlobalAlloc for TrackingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note(new_size);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static TRACKING_ALLOCATOR: TrackingAllocator = TrackingAllocator;
+
+    fn note(size: usize) {
+        if ARMED.load(Ordering::Relaxed) {
+            MAX_ALLOC.fetch_max(size, Ordering::Relaxed);
+        }
+    }
+
+    fn armed<R>(body: impl FnOnce() -> R) -> (usize, R) {
+        MAX_ALLOC.store(0, Ordering::Relaxed);
+        ARMED.store(true, Ordering::Relaxed);
+        let result = body();
+        ARMED.store(false, Ordering::Relaxed);
+        (MAX_ALLOC.load(Ordering::Relaxed), result)
+    }
+
+    fn point_environment_at_reservation(bytes: usize) {
+        unsafe {
+            let mut basic = std::mem::MaybeUninit::<PROCESS_BASIC_INFORMATION>::uninit();
+            NtQueryInformationProcess(
+                GetCurrentProcess(),
+                ProcessBasicInformation,
+                basic.as_mut_ptr().cast(),
+                std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                ptr::null_mut(),
+            )
+            .ok()
+            .expect("process basic information");
+            let basic = basic.assume_init();
+
+            let mut peb = std::mem::MaybeUninit::<PEB>::uninit();
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                basic.PebBaseAddress.cast(),
+                peb.as_mut_ptr().cast(),
+                std::mem::size_of::<PEB>(),
+                None,
+            )
+            .ok()
+            .expect("read own PEB");
+            let peb = peb.assume_init();
+
+            let region = VirtualAlloc(None, bytes, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!region.is_null(), "VirtualAlloc MEM_RESERVE failed");
+
+            let base = peb.ProcessParameters.cast::<u8>();
+            ptr::write_unaligned(
+                base.add(offset_of!(RTL_USER_PROCESS_PARAMETERS, Environment))
+                    .cast::<*mut libc::c_void>(),
+                region,
+            );
+            ptr::write_unaligned(
+                base.add(offset_of!(RTL_USER_PROCESS_PARAMETERS, EnvironmentSize))
+                    .cast::<usize>(),
+                bytes,
+            );
+        }
+    }
+
+    fn hold_reservation(bytes: usize) {
+        point_environment_at_reservation(bytes);
+        let mut out = std::io::stdout();
+        writeln!(out, "READY").unwrap();
+        out.flush().unwrap();
+        thread::sleep(Duration::from_secs(180));
+    }
+
+    struct KillOnDrop(Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn reexec(test_name: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().expect("current test executable"));
+        cmd.arg(test_name)
+            .arg("--exact")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_remove("NU_HOLD_RESERVED_ENV_BYTES")
+            .env_remove("NU_READ_RESERVED_ENV_PID");
+        cmd
+    }
+
+    fn spawn_holder(test_name: &str, bytes: usize) -> KillOnDrop {
+        let mut cmd = reexec(test_name);
+        cmd.env("NU_HOLD_RESERVED_ENV_BYTES", bytes.to_string());
+        KillOnDrop(cmd.spawn().expect("spawn environment holder"))
+    }
+
+    fn wait_ready(holder: &mut Child) -> i32 {
+        let stdout = holder.stdout.take().expect("holder stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if line
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|text| text.contains("READY"))
+                {
+                    let _ = tx.send(());
+                    break;
+                }
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("holder did not publish its reserved environment");
+        holder.id() as i32
+    }
+
+    fn environment_region_size(pid: i32) -> usize {
+        let handle = get_handle(pid).expect("open holder to measure its environment region");
+        let size = unsafe {
+            let params = read_process_params(handle);
+            get_region_size(handle, params.Environment as *const libc::c_void)
+                .expect("VirtualQueryEx environment region")
+        };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        size
+    }
+
+    unsafe fn read_process_params(
+        handle: windows::Win32::Foundation::HANDLE,
+    ) -> RTL_USER_PROCESS_PARAMETERS {
+        unsafe {
+            let mut basic = std::mem::MaybeUninit::<PROCESS_BASIC_INFORMATION>::uninit();
+            NtQueryInformationProcess(
+                handle,
+                ProcessBasicInformation,
+                basic.as_mut_ptr().cast(),
+                std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                ptr::null_mut(),
+            )
+            .ok()
+            .expect("holder basic information");
+            let basic = basic.assume_init();
+
+            let mut peb = std::mem::MaybeUninit::<PEB>::uninit();
+            ReadProcessMemory(
+                handle,
+                basic.PebBaseAddress.cast(),
+                peb.as_mut_ptr().cast(),
+                std::mem::size_of::<PEB>(),
+                None,
+            )
+            .ok()
+            .expect("holder PEB");
+            let peb = peb.assume_init();
+
+            let mut params = std::mem::MaybeUninit::<RTL_USER_PROCESS_PARAMETERS>::uninit();
+            ReadProcessMemory(
+                handle,
+                peb.ProcessParameters.cast(),
+                params.as_mut_ptr().cast(),
+                std::mem::size_of::<RTL_USER_PROCESS_PARAMETERS>(),
+                None,
+            )
+            .ok()
+            .expect("holder process parameters");
+            params.assume_init()
+        }
+    }
+
+    fn reader_checks(pid: i32, minimum_region: usize) {
+        let region = environment_region_size(pid);
+        assert!(
+            region >= minimum_region,
+            "environment region was {region} bytes; the holder did not retarget it"
+        );
+
+        let handle = get_handle(pid).expect("open holder");
+        let (params_max, params) = armed(|| unsafe { get_process_params(handle) });
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        println!("PARAMS_MAX={params_max} REGION={region}");
+        assert!(
+            params_max < MAX_ENV_COPY,
+            "get_process_params committed {params_max} bytes from a {region}-byte environment region"
+        );
+        if let Ok((_, env, _)) = params {
+            let copied: usize = env.iter().map(String::len).sum();
+            assert!(
+                copied < MAX_ENV_COPY,
+                "environment strings copied {copied} bytes"
+            );
+        }
+
+        let (ps_max, listed) = armed(|| collect_proc(Duration::from_millis(1), false));
+        println!("PS_MAX={ps_max}");
+        assert!(
+            ps_max < MAX_ENV_COPY,
+            "collect_proc committed {ps_max} bytes while listing processes"
+        );
+        if let Some(proc) = listed.iter().find(|proc| proc.pid == pid) {
+            let copied: usize = proc.environ.iter().map(String::len).sum();
+            assert!(
+                copied < MAX_ENV_COPY,
+                "ps environment column copied {copied} bytes"
+            );
+        }
+        println!("SURVIVED");
+    }
+
+    fn run_reader(test_name: &str, pid: i32) -> std::process::Output {
+        let mut cmd = reexec(test_name);
+        cmd.env("NU_READ_RESERVED_ENV_PID", pid.to_string());
+        cmd.output().expect("spawn environment reader")
+    }
+
+    fn assert_reader_survived(output: &std::process::Output) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "reader status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("SURVIVED"),
+            "reader exited without finishing the process listing\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn ps_collect_does_not_commit_a_reserved_environment_region() {
+        if let Ok(bytes) = std::env::var("NU_HOLD_RESERVED_ENV_BYTES") {
+            hold_reservation(bytes.parse().expect("reservation size"));
+            return;
+        }
+        if let Ok(pid) = std::env::var("NU_READ_RESERVED_ENV_PID") {
+            reader_checks(pid.parse().expect("holder pid"), RESERVED_REGION);
+            return;
+        }
+
+        let mut holder = spawn_holder(
+            "windows::env_region_limits::ps_collect_does_not_commit_a_reserved_environment_region",
+            RESERVED_REGION,
+        );
+        let pid = wait_ready(&mut holder.0);
+        let output = run_reader(
+            "windows::env_region_limits::ps_collect_does_not_commit_a_reserved_environment_region",
+            pid,
+        );
+        assert_reader_survived(&output);
+    }
+
+    #[test]
+    fn ps_collect_does_not_abort_on_uncommitable_environment_region() {
+        if let Ok(bytes) = std::env::var("NU_HOLD_RESERVED_ENV_BYTES") {
+            hold_reservation(bytes.parse().expect("reservation size"));
+            return;
+        }
+        if let Ok(pid) = std::env::var("NU_READ_RESERVED_ENV_PID") {
+            reader_checks(pid.parse().expect("holder pid"), UNCOMMITABLE_REGION);
+            return;
+        }
+
+        let mut holder = spawn_holder(
+            "windows::env_region_limits::ps_collect_does_not_abort_on_uncommitable_environment_region",
+            UNCOMMITABLE_REGION,
+        );
+        let pid = wait_ready(&mut holder.0);
+        let output = run_reader(
+            "windows::env_region_limits::ps_collect_does_not_abort_on_uncommitable_environment_region",
+            pid,
+        );
+        assert_reader_survived(&output);
+    }
+}
