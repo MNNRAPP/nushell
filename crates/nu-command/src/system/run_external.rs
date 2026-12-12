@@ -107,8 +107,8 @@ If you create a custom command with this name, that will be used instead."#
         // File extensions of .COM, .EXE, .BAT, and .CMD are ignored because Windows
         // can run those files directly. PS1 files are also ignored and that
         // extension is handled in a separate block below.
-        let pathext_script_in_windows = if cfg!(windows) {
-            if let Some(executable) = which(&expanded_name, &paths, cwd.as_ref()) {
+        let pathext_script_path = if cfg!(windows) {
+            which(&expanded_name, &paths, cwd.as_ref()).filter(|executable| {
                 let ext = executable
                     .extension()
                     .unwrap_or_default()
@@ -118,12 +118,11 @@ If you create a custom command with this name, that will be used instead."#
                 !["COM", "EXE", "BAT", "CMD", "PS1"]
                     .iter()
                     .any(|c| *c == ext)
-            } else {
-                false
-            }
+            })
         } else {
-            false
+            None
         };
+        let pathext_script_in_windows = pathext_script_path.is_some();
 
         // let's make sure it's a .ps1 script, but only on Windows
         let (potential_powershell_script, path_to_ps1_executable) = if cfg!(windows) {
@@ -184,12 +183,24 @@ If you create a custom command with this name, that will be used instead."#
         #[cfg(windows)]
         if is_cmd_internal_command(&name_str) || pathext_script_in_windows {
             // The /D flag disables execution of AutoRun commands from registry.
-            // The /C flag followed by a command name instructs CMD to execute
-            // that command and quit.
-            command.args(["/D", "/C", &expanded_name.to_string_lossy()]);
-            for arg in &args {
-                command.raw_arg(escape_cmd_argument(arg)?);
+            // /V:OFF keeps `!` literal even if delayed expansion is enabled in the registry.
+            // With /S, CMD strips exactly the first and last quote of the text after /C,
+            // which are the outer quotes added below, so quotes around the script path
+            // and arguments stay in place and metacharacters inside them stay literal.
+            command.args(["/D", "/V:OFF", "/S", "/C"]);
+            let mut command_line = OsString::from("\"");
+            match &pathext_script_path {
+                Some(script) if !is_cmd_internal_command(&name_str) => {
+                    command_line.push(escape_cmd_script_path(script, name.span())?);
+                }
+                _ => command_line.push(&*name_str),
             }
+            for arg in &args {
+                command_line.push(" ");
+                command_line.push(escape_cmd_argument(arg)?);
+            }
+            command_line.push("\"");
+            command.raw_arg(command_line);
         } else if potential_powershell_script {
             command.args([
                 "-File",
@@ -737,6 +748,30 @@ fn escape_cmd_argument(arg: &Spanned<OsString>) -> Result<Cow<'_, OsStr>, ShellE
     }
 }
 
+/// Quote the path of a script run through `cmd.exe /C` so that CMD special characters
+/// in it (`&`, `|`, `<`, `>`, `^`, ...) are not interpreted. The result can be safely
+/// placed inside the quoted command line passed to `raw_arg()`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn escape_cmd_script_path(path: &Path, span: Span) -> Result<OsString, ShellError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes
+        .iter()
+        .any(|b| matches!(b, b'"' | b'%') || b.is_ascii_control())
+    {
+        // Quotes would end the quoting early, % expands environment variables even
+        // inside quotes, and control characters such as new lines truncate the command.
+        return Err(ShellError::ExternalCommand {
+            label: "Scripts run through CMD cannot have double quotes, percent signs '%' or control characters in their path".into(),
+            help: "some characters currently cannot be securely escaped; rename the script or its parent directories".into(),
+            span,
+        });
+    }
+    let mut quoted = OsString::from("\"");
+    quoted.push(path.as_os_str());
+    quoted.push("\"");
+    Ok(quoted)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -819,5 +854,25 @@ mod test {
         );
         write_pipeline_data(engine_state.clone(), stack.clone(), input, &mut buf).unwrap();
         assert_eq!(buf, b"foo");
+    }
+
+    #[test]
+    fn test_escape_cmd_script_path() {
+        let span = Span::test_data();
+        assert_eq!(
+            escape_cmd_script_path(Path::new(r"C:\a&calc.exe&b\build.js"), span).unwrap(),
+            OsString::from(r#""C:\a&calc.exe&b\build.js""#)
+        );
+        assert_eq!(
+            escape_cmd_script_path(Path::new(r"C:\safe dir\build.js"), span).unwrap(),
+            OsString::from(r#""C:\safe dir\build.js""#)
+        );
+        for path in [
+            r"C:\%COMSPEC%\build.js",
+            "C:\\a\"&calc&\"\\build.js",
+            "C:\\a\r\ncalc\\build.js",
+        ] {
+            assert!(escape_cmd_script_path(Path::new(path), span).is_err());
+        }
     }
 }
