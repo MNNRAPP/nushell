@@ -430,4 +430,222 @@ mod test {
             result.expect("There should be a result")
         )
     }
+
+    /// Alias bomb used by the security tests.
+    ///
+    /// `base` copies of a string are anchored, then each of `levels` sequences
+    /// repeats the previous anchor `fanout` times. serde_yaml 0.9.34 (the
+    /// version in Cargo.lock) turns that into owned values. Its repetition
+    /// limit is `events.len() * 100` alias jumps (`serde_yaml` `de.rs` jump),
+    /// which this shape stays under: a 1470-byte document with base=200,
+    /// fanout=10, levels=3 deserializes successfully and the `root` key holds
+    /// 200_000 strings.
+    fn alias_bomb(base_width: usize, fanout: usize, levels: usize) -> String {
+        let mut document = String::new();
+        document.push_str("a: &a\n");
+        for _ in 0..base_width {
+            document.push_str("  - x\n");
+        }
+        let mut previous = "a".to_string();
+        for level in 0..levels {
+            let name = format!("n{level}");
+            document.push_str(&format!("{name}: &{name}\n"));
+            for _ in 0..fanout {
+                document.push_str(&format!("  - *{previous}\n"));
+            }
+            previous = name;
+        }
+        document.push_str(&format!("root: *{previous}\n"));
+        document
+    }
+
+    fn count_strings(value: &Value) -> usize {
+        if value.as_str().is_ok() {
+            return 1;
+        }
+        if let Ok(list) = value.as_list() {
+            return list.iter().map(count_strings).sum();
+        }
+        if let Ok(record) = value.as_record() {
+            return record.values().map(count_strings).sum();
+        }
+        0
+    }
+
+    fn resident_kib() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix("VmRSS:")?;
+                rest.split_whitespace().next()?.parse().ok()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn yaml_alias_expansion_from_yaml_string_is_rejected() {
+        let document = alias_bomb(200, 10, 3);
+        let source_bytes = document.len();
+        let before = resident_kib();
+        let result = from_yaml_string_to_value(&document, Span::test_data(), Span::test_data());
+        let after = resident_kib();
+        let expanded = result.as_ref().ok().map(count_strings).unwrap_or(0);
+        assert!(
+            result.is_err() && after.saturating_sub(before) < 32 * 1024,
+            "from_yaml_string_to_value expanded a {source_bytes}-byte alias bomb (is_err={}, expanded_strings={expanded}, rss_growth_kib={})",
+            result.is_err(),
+            after.saturating_sub(before),
+        );
+    }
+
+    #[test]
+    fn yaml_alias_expansion_later_document_is_rejected() {
+        let document = format!("safe: true\n---\n{}", alias_bomb(200, 10, 3));
+        let source_bytes = document.len();
+        let before = resident_kib();
+        let result = from_yaml_string_to_value(&document, Span::test_data(), Span::test_data());
+        let after = resident_kib();
+        let expanded = result.as_ref().ok().map(count_strings).unwrap_or(0);
+        assert!(
+            result.is_err() && after.saturating_sub(before) < 32 * 1024,
+            "a later YAML document in the same stream expanded a {source_bytes}-byte alias bomb (is_err={}, expanded_strings={expanded}, rss_growth_kib={})",
+            result.is_err(),
+            after.saturating_sub(before),
+        );
+    }
+
+    fn engine_with_yaml_commands() -> Box<EngineState> {
+        let mut engine_state = Box::new(EngineState::new());
+        let delta = {
+            let mut working_set = StateWorkingSet::new(&engine_state);
+            working_set.add_decl(Box::new(FromYaml {}));
+            working_set.add_decl(Box::new(FromYml {}));
+            #[cfg(feature = "os")]
+            working_set.add_decl(Box::new(crate::Open {}));
+            working_set.render()
+        };
+        engine_state
+            .merge_delta(delta)
+            .expect("Error merging delta");
+        engine_state
+    }
+
+    fn eval_nu(
+        src: &str,
+        cwd: &std::path::Path,
+        engine_state: &mut Box<EngineState>,
+    ) -> Result<Value, ShellError> {
+        let (block, mut working_set) = nu_cmd_lang::parse(src, engine_state);
+        working_set.add_block(block.clone());
+        engine_state
+            .merge_delta(working_set.render())
+            .expect("Error merging delta");
+        let mut stack = Stack::new().collect_value();
+        stack.add_env_var(
+            "PWD".to_string(),
+            Value::string(cwd.to_string_lossy().to_string(), Span::test_data()),
+        );
+        nu_engine::eval_block::<nu_protocol::debugger::WithoutDebug>(
+            engine_state,
+            &mut stack,
+            &block,
+            PipelineData::empty(),
+        )
+        .and_then(|data| data.body.into_value(Span::test_data()))
+    }
+
+    fn assert_nu_rejects_alias_bomb(
+        label: &str,
+        src: &str,
+        cwd: &std::path::Path,
+        source_bytes: usize,
+    ) {
+        let mut engine_state = engine_with_yaml_commands();
+        let before = resident_kib();
+        let result = eval_nu(src, cwd, &mut engine_state);
+        let after = resident_kib();
+        let expanded = result.as_ref().ok().map(count_strings).unwrap_or(0);
+        assert!(
+            result.is_err() && after.saturating_sub(before) < 32 * 1024,
+            "{label} expanded a {source_bytes}-byte alias bomb (is_err={}, expanded_strings={expanded}, rss_growth_kib={})",
+            result.is_err(),
+            after.saturating_sub(before),
+        );
+    }
+
+    fn reject_command(label: &str, file_name: &str, command: &str) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let document = alias_bomb(200, 10, 3);
+        std::fs::write(dir.path().join(file_name), &document).expect("write bomb");
+        assert_nu_rejects_alias_bomb(label, command, dir.path(), document.len());
+    }
+
+    #[test]
+    #[cfg(feature = "os")]
+    fn yaml_alias_expansion_from_yaml_command_is_rejected() {
+        reject_command("from yaml", "bomb.yaml", "open --raw bomb.yaml | from yaml");
+    }
+
+    #[test]
+    #[cfg(feature = "os")]
+    fn yaml_alias_expansion_from_yml_command_is_rejected() {
+        reject_command("from yml", "bomb.yaml", "open --raw bomb.yaml | from yml");
+    }
+
+    #[test]
+    #[cfg(feature = "os")]
+    fn yaml_alias_expansion_open_yaml_is_rejected() {
+        reject_command("open yaml", "bomb.yaml", "open bomb.yaml");
+    }
+
+    #[test]
+    #[cfg(feature = "os")]
+    fn yaml_alias_expansion_open_yml_is_rejected() {
+        reject_command("open yml", "bomb.yml", "open bomb.yml");
+    }
+
+    #[test]
+    #[cfg(feature = "os")]
+    fn yaml_alias_expansion_open_uppercase_yaml_is_rejected() {
+        reject_command("open YAML", "bomb.YAML", "open bomb.YAML");
+    }
+
+    #[test]
+    #[cfg(feature = "os")]
+    fn yaml_alias_expansion_open_uppercase_yml_is_rejected() {
+        reject_command("open YML", "bomb.YML", "open bomb.YML");
+    }
+
+    #[test]
+    #[cfg(feature = "os")]
+    fn yaml_alias_expansion_open_raw_keeps_unparsed_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let document = alias_bomb(200, 10, 3);
+        std::fs::write(dir.path().join("bomb.yaml"), &document).expect("write bomb");
+        let mut engine_state = engine_with_yaml_commands();
+        let before = resident_kib();
+        let result = eval_nu("open --raw bomb.yaml", dir.path(), &mut engine_state);
+        let after = resident_kib();
+        let value = result.expect("open --raw must return the unparsed file");
+        let text = value
+            .as_str()
+            .expect("open --raw of a yaml file should be text");
+        assert!(
+            text.contains("&a") && text.contains("*n2"),
+            "open --raw dropped alias markers"
+        );
+        assert!(
+            text.len() + 8 >= document.len() && text.len() <= document.len() + 8,
+            "open --raw length {} did not match source {}",
+            text.len(),
+            document.len()
+        );
+        assert!(
+            after.saturating_sub(before) < 32 * 1024,
+            "open --raw expanded aliases (rss_growth_kib={})",
+            after.saturating_sub(before)
+        );
+        assert_eq!(count_strings(&value), 1);
+    }
 }
