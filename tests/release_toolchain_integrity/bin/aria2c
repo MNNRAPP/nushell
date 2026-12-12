@@ -1,0 +1,92 @@
+#!/bin/bash
+# Stand-in for aria2 1.36.0 (the ubuntu-22.04 runner package).
+# Default directory is the current directory (OptionHandlerFactory.cc PREF_DIR).
+# Default filename is the URL basename (HttpResponse::determineFilename).
+# A checksum is enforced only when --checksum is passed (download_helper.cc).
+# On mismatch aria2 sets CHECKSUM_ERROR (32) and main.cc returns that status.
+
+set -euo pipefail
+
+url=""
+out=""
+dir="."
+checksum=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -q|--quiet)
+      shift
+      ;;
+    --checksum)
+      checksum="${2:-}"
+      shift 2
+      ;;
+    --checksum=*)
+      checksum="${1#--checksum=}"
+      shift
+      ;;
+    -o|--out)
+      out="${2:-}"
+      shift 2
+      ;;
+    --out=*)
+      out="${1#--out=}"
+      shift
+      ;;
+    -d|--dir)
+      dir="${2:-}"
+      shift 2
+      ;;
+    --dir=*)
+      dir="${1#--dir=}"
+      shift
+      ;;
+    http://*|https://*)
+      url="$1"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$url" ]]; then
+  echo "aria2c: no URL" >&2
+  exit 1
+fi
+
+base="$(basename "$url")"
+src="${TOOLCHAIN_ARCHIVE_DIR:?}/$base"
+if [[ ! -f "$src" ]]; then
+  echo "aria2c: no bytes for $url" >&2
+  exit 1
+fi
+
+if [[ -n "$checksum" ]]; then
+  algo="${checksum%%=*}"
+  digest="${checksum#*=}"
+  algo="$(printf '%s' "$algo" | tr '[:upper:]' '[:lower:]')"
+  case "$algo" in
+    sha-256|sha256) cmd=(sha256sum) ;;
+    sha-1|sha1) cmd=(sha1sum) ;;
+    *)
+      echo "aria2c: unsupported checksum type $algo" >&2
+      exit 32
+      ;;
+  esac
+  actual="$("${cmd[@]}" "$src" | awk '{print $1}')"
+  expect="$(printf '%s' "$digest" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$actual" != "$expect" ]]; then
+    echo "aria2c: checksum mismatch for $base" >&2
+    exit 32
+  fi
+fi
+
+mkdir -p "$dir"
+if [[ -z "$out" ]]; then
+  out="$base"
+fi
+cat "$src" > "$dir/$out"
+printf '%s\n' "$url" >> "${TOOLCHAIN_DOWNLOAD_LOG:?}"
+exit 0

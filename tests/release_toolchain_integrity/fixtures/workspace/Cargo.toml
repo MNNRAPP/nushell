@@ -1,0 +1,7 @@
+[package]
+name = "nu"
+version = "9.9.9"
+edition = "2021"
+
+[features]
+static-link-openssl = []
