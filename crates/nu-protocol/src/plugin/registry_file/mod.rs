@@ -14,6 +14,53 @@ const BUFFER_SIZE: usize = 65536;
 const COMPRESSION_QUALITY: u32 = 3; // 1 can be very bad
 const WIN_SIZE: u32 = 20; // recommended 20-22
 
+/// Maximum number of bytes that may be decompressed from the plugin registry file.
+///
+/// Brotli can expand a tiny input into gigabytes, so decoding must stop well before that.
+const MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+/// A reader that fails once more than `limit` bytes have been read from `inner`.
+struct LimitedReader<R> {
+    inner: R,
+    limit: usize,
+    remaining: usize,
+    exceeded: bool,
+}
+
+impl<R: Read> LimitedReader<R> {
+    fn new(inner: R, limit: usize) -> Self {
+        LimitedReader {
+            inner,
+            limit,
+            remaining: limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.exceeded && !buf.is_empty() {
+            // Ask for one byte past the limit so that ending exactly at the limit is not an error.
+            let max = buf.len().min(self.remaining.saturating_add(1));
+            let n = self.inner.read(&mut buf[..max])?;
+            if n <= self.remaining {
+                self.remaining -= n;
+                return Ok(n);
+            }
+            self.exceeded = true;
+        }
+        if self.exceeded {
+            Err(std::io::Error::other(format!(
+                "decompressed data exceeds limit of {} bytes",
+                self.limit
+            )))
+        } else {
+            Ok(0)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PluginRegistryFile {
     /// The Nushell version that last updated the file.
@@ -44,7 +91,10 @@ impl PluginRegistryFile {
         error_span: Option<Span>,
     ) -> Result<PluginRegistryFile, ShellError> {
         // Format is brotli compressed messagepack
-        let brotli_reader = brotli::Decompressor::new(reader, BUFFER_SIZE);
+        let brotli_reader = LimitedReader::new(
+            brotli::Decompressor::new(reader, BUFFER_SIZE),
+            MAX_DECOMPRESSED_BYTES,
+        );
 
         rmp_serde::from_read(brotli_reader).map_err(|err| ShellError::GenericError {
             error: format!("Failed to load plugin file: {err}"),

@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use nu_engine::command_prelude::*;
 
-use super::msgpack::{Opts, read_msgpack};
+use super::msgpack::{LimitedReader, MAX_DECOMPRESSED_BYTES, Opts, read_msgpack};
 
 const BUFFER_SIZE: usize = 65536;
 
@@ -47,14 +47,20 @@ impl Command for FromMsgpackz {
         let out = match input {
             // Deserialize from a byte buffer
             PipelineData::Value(Value::Binary { val: bytes, .. }, _) => {
-                let reader = brotli::Decompressor::new(Cursor::new(bytes), BUFFER_SIZE);
+                let reader = LimitedReader::new(
+                    brotli::Decompressor::new(Cursor::new(bytes), BUFFER_SIZE),
+                    MAX_DECOMPRESSED_BYTES,
+                );
                 read_msgpack(reader, opts)
             }
             // Deserialize from a raw stream directly without having to collect it
             PipelineData::ByteStream(stream, ..) => {
                 let span = stream.span();
                 if let Some(reader) = stream.reader() {
-                    let reader = brotli::Decompressor::new(reader, BUFFER_SIZE);
+                    let reader = LimitedReader::new(
+                        brotli::Decompressor::new(reader, BUFFER_SIZE),
+                        MAX_DECOMPRESSED_BYTES,
+                    );
                     read_msgpack(reader, opts)
                 } else {
                     Err(ShellError::PipelineMismatch {
