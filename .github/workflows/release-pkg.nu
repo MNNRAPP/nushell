@@ -79,22 +79,22 @@ if $os in ['macos-latest'] or $USE_UBUNTU {
             cargo-build-nu
         }
         'aarch64-unknown-linux-musl' => {
-            aria2c https://github.com/nushell/integrations/releases/download/build-tools/aarch64-linux-musl-cross.tgz
-            tar -xf aarch64-linux-musl-cross.tgz -C $env.HOME
+            let toolchain = (fetch-verified https://github.com/nushell/integrations/releases/download/build-tools/aarch64-linux-musl-cross.tgz c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38)
+            $toolchain | tar -xzf - -C $env.HOME
             $env.PATH = ($env.PATH | split row (char esep) | prepend $'($env.HOME)/aarch64-linux-musl-cross/bin')
             $env.CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = 'aarch64-linux-musl-gcc'
             cargo-build-nu
         }
         'armv7-unknown-linux-musleabihf' => {
-            aria2c https://github.com/nushell/integrations/releases/download/build-tools/armv7r-linux-musleabihf-cross.tgz
-            tar -xf armv7r-linux-musleabihf-cross.tgz -C $env.HOME
+            let toolchain = (fetch-verified https://github.com/nushell/integrations/releases/download/build-tools/armv7r-linux-musleabihf-cross.tgz 9e7a7fefcd650499fecaf03cdfe7dbde3537bc98a524072da4bf1010f2577f4e)
+            $toolchain | tar -xzf - -C $env.HOME
             $env.PATH = ($env.PATH | split row (char esep) | prepend $'($env.HOME)/armv7r-linux-musleabihf-cross/bin')
             $env.CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = 'armv7r-linux-musleabihf-gcc'
             cargo-build-nu
         }
         'loongarch64-unknown-linux-gnu' => {
-            aria2c https://github.com/loongson/build-tools/releases/download/2024.11.01/x86_64-cross-tools-loongarch64-binutils_2.43.1-gcc_14.2.0-glibc_2.40.tar.xz
-            tar xf x86_64-cross-tools-loongarch64-*.tar.xz
+            let toolchain = (fetch-verified https://github.com/loongson/build-tools/releases/download/2024.11.01/x86_64-cross-tools-loongarch64-binutils_2.43.1-gcc_14.2.0-glibc_2.40.tar.xz 3405faee1cb757d9e42962013a3fe0dfb62ebf44b4c0739833f4b9528a99a017)
+            $toolchain | tar -xJf -
             $env.PATH = ($env.PATH | split row (char esep) | prepend $'($env.PWD)/cross-tools/bin')
             $env.CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER = 'loongarch64-unknown-linux-gnu-gcc'
             # Workaround for Rust 1.87 TLS issues: abort strategy to bypass TLS-dependent panic handling
@@ -103,8 +103,8 @@ if $os in ['macos-latest'] or $USE_UBUNTU {
         }
         'loongarch64-unknown-linux-musl' => {
             print $"(ansi g)Downloading LoongArch64 musl cross-compilation toolchain...(ansi reset)"
-            aria2c -q https://github.com/LoongsonLab/oscomp-toolchains-for-oskernel/releases/download/loongarch64-linux-musl-cross-gcc-13.2.0/loongarch64-linux-musl-cross.tgz
-            tar -xf loongarch64-linux-musl-cross.tgz
+            let toolchain = (fetch-verified https://github.com/LoongsonLab/oscomp-toolchains-for-oskernel/releases/download/loongarch64-linux-musl-cross-gcc-13.2.0/loongarch64-linux-musl-cross.tgz 72c4f48c955345356bd05766129bc47ee03bdfdeebec4f47e8082b2ecc45e5fa)
+            $toolchain | tar -xzf -
             $env.PATH = ($env.PATH | split row (char esep) | prepend $'($env.PWD)/loongarch64-linux-musl-cross/bin')
             $env.CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_MUSL_LINKER = "loongarch64-linux-musl-gcc"
             # Workaround for Rust 1.87 TLS issues: abort strategy to bypass TLS-dependent panic handling
@@ -227,10 +227,38 @@ def fetch-less [
     let less_zip = $'less-($arch).zip'
     print $'Fetching less archive: (ansi g)($less_zip)(ansi reset)'
     let url = $'https://github.com/jftuga/less-Windows/releases/download/less-v668/($less_zip)'
+    let expected = {
+        x64: '71670eae81b4853ffa12f85c731c0bf56bf9e9be681a6062aac64e8ef50205a5'
+        arm64: '3d0b0cdb53ee2f86215bff75b35257ec86645a34a092fd75aa7e63783f7009b7'
+    } | get $arch
     http get https://github.com/jftuga/less-Windows/blob/master/LICENSE | save -rf LICENSE-for-less.txt
-    http get $url | save -rf $less_zip
+    let bytes = (http get --raw $url | into binary)
+    assert-sha256 $url $bytes $expected
+    $bytes | save -rf $less_zip
     unzip $less_zip
     rm $less_zip lesskey.exe
+}
+
+# Download a release asset and return its bytes only if they match the pinned SHA-256.
+# The returned bytes are what callers extract, so the file on disk is read exactly once.
+def fetch-verified [
+    url: string     # The asset to download
+    sha256: string  # The expected lowercase hex SHA-256 of the asset
+] {
+    let file = $url | path basename
+    rm -f $file
+    aria2c -q --allow-overwrite=true --auto-file-renaming=false -o $file $url
+    let bytes = (open --raw $file | into binary)
+    rm -f $file
+    assert-sha256 $url $bytes $sha256
+    $bytes
+}
+
+def assert-sha256 [url: string, bytes: binary, expected: string] {
+    let actual = ($bytes | hash sha256)
+    if $actual != $expected {
+        error make { msg: $'SHA-256 mismatch for ($url): expected ($expected), got ($actual)' }
+    }
 }
 
 def 'cargo-build-nu' [] {
