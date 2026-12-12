@@ -16,6 +16,53 @@ use rmp::decode::{self as mp, ValueReadError};
 /// Max recursion depth
 const MAX_DEPTH: usize = 50;
 
+/// Max number of bytes decoded from compressed input, and max length of a single string or binary
+/// value, so that a small input can't make us allocate huge buffers.
+pub(crate) const MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+fn size_limit_message(limit: usize) -> String {
+    format!("decompressed data exceeds limit of {limit} bytes")
+}
+
+/// A reader that fails once more than `limit` bytes have been read from `inner`.
+pub(crate) struct LimitedReader<R> {
+    inner: R,
+    limit: usize,
+    remaining: usize,
+    exceeded: bool,
+}
+
+impl<R: io::Read> LimitedReader<R> {
+    pub(crate) fn new(inner: R, limit: usize) -> Self {
+        LimitedReader {
+            inner,
+            limit,
+            remaining: limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl<R: io::Read> io::Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.exceeded && !buf.is_empty() {
+            // Ask for one byte past the limit so that ending exactly at the limit is not an error.
+            let max = buf.len().min(self.remaining.saturating_add(1));
+            let n = self.inner.read(&mut buf[..max])?;
+            if n <= self.remaining {
+                self.remaining -= n;
+                return Ok(n);
+            }
+            self.exceeded = true;
+        }
+        if self.exceeded {
+            Err(io::Error::other(size_limit_message(self.limit)))
+        } else {
+            Ok(0)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct FromMsgpack;
 
@@ -390,15 +437,32 @@ fn read_value(input: &mut impl io::Read, span: Span, depth: usize) -> Result<Val
 }
 
 fn read_str(input: &mut impl io::Read, len: usize, span: Span) -> Result<Value, ReadError> {
-    let mut buf = vec![0; len];
-    input.read_exact(&mut buf).err_span(span)?;
+    let buf = read_bytes(input, len, span)?;
     Ok(Value::string(String::from_utf8(buf).err_span(span)?, span))
 }
 
 fn read_bin(input: &mut impl io::Read, len: usize, span: Span) -> Result<Value, ReadError> {
+    Ok(Value::binary(read_bytes(input, len, span)?, span))
+}
+
+/// Read a length-prefixed payload, refusing lengths over the limit before allocating.
+fn read_bytes(input: &mut impl io::Read, len: usize, span: Span) -> Result<Vec<u8>, ReadError> {
+    if len > MAX_DECOMPRESSED_BYTES {
+        return Err(ShellError::GenericError {
+            error: "MessagePack value is too large".into(),
+            msg: format!(
+                "value declares {len} bytes: {}",
+                size_limit_message(MAX_DECOMPRESSED_BYTES)
+            ),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        }
+        .into());
+    }
     let mut buf = vec![0; len];
     input.read_exact(&mut buf).err_span(span)?;
-    Ok(Value::binary(buf, span))
+    Ok(buf)
 }
 
 fn read_array(
