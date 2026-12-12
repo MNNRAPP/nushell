@@ -2,7 +2,7 @@
 
 use crate::{
     lex, lite_parse,
-    parser::{is_variable, parse_value},
+    parser::{is_variable, parse_value, with_nesting_limit},
 };
 use nu_protocol::{
     ParseError, Span, SyntaxShape, Type, VarId,
@@ -18,6 +18,15 @@ pub fn garbage(span: Span) -> MatchPattern {
 }
 
 pub fn parse_pattern(working_set: &mut StateWorkingSet, span: Span) -> MatchPattern {
+    with_nesting_limit(
+        working_set,
+        || span,
+        |_, span| garbage(span),
+        |working_set| parse_pattern_inner(working_set, span),
+    )
+}
+
+fn parse_pattern_inner(working_set: &mut StateWorkingSet, span: Span) -> MatchPattern {
     let bytes = working_set.get_span_contents(span);
 
     if bytes.starts_with(b"$") {

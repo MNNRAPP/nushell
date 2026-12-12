@@ -107,16 +107,31 @@ pub fn from_nuon(input: &str, span: Option<Span>) -> Result<Value, ShellError> {
         });
     }
 
-    let value = convert_to_value(expr, span.unwrap_or(Span::unknown()), input)?;
+    let value = convert_to_value(expr, span.unwrap_or(Span::unknown()), input, 0)?;
 
     Ok(value)
 }
+
+/// Maximum nesting of lists, records and tables in NUON data.
+///
+/// The conversion is recursive, so deeper data is rejected rather than risking a stack overflow.
+const MAX_NESTING_DEPTH: usize = 128;
 
 fn convert_to_value(
     expr: Expression,
     span: Span,
     original_text: &str,
+    depth: usize,
 ) -> Result<Value, ShellError> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(ShellError::OutsideSpannedLabeledError {
+            src: original_text.to_string(),
+            error: "Error when loading".into(),
+            msg: format!("nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"),
+            span: expr.span,
+        });
+    }
+
     match expr.expr {
         Expr::AttributeBlock(..) => Err(ShellError::OutsideSpannedLabeledError {
             src: original_text.to_string(),
@@ -176,7 +191,7 @@ fn convert_to_value(
                     span: expr.span,
                 })
             } else {
-                convert_to_value(full_cell_path.head, span, original_text)
+                convert_to_value(full_cell_path.head, span, original_text, depth + 1)
             }
         }
 
@@ -215,7 +230,7 @@ fn convert_to_value(
             for item in vals {
                 match item {
                     ListItem::Item(expr) => {
-                        output.push(convert_to_value(expr, span, original_text)?);
+                        output.push(convert_to_value(expr, span, original_text, depth + 1)?);
                     }
                     ListItem::Spread(_, inner) => {
                         return Err(ShellError::OutsideSpannedLabeledError {
@@ -245,19 +260,19 @@ fn convert_to_value(
         }),
         Expr::Range(range) => {
             let from = if let Some(f) = range.from {
-                convert_to_value(f, span, original_text)?
+                convert_to_value(f, span, original_text, depth + 1)?
             } else {
                 Value::nothing(expr.span)
             };
 
             let next = if let Some(s) = range.next {
-                convert_to_value(s, span, original_text)?
+                convert_to_value(s, span, original_text, depth + 1)?
             } else {
                 Value::nothing(expr.span)
             };
 
             let to = if let Some(t) = range.to {
-                convert_to_value(t, span, original_text)?
+                convert_to_value(t, span, original_text, depth + 1)?
             } else {
                 Value::nothing(expr.span)
             };
@@ -294,7 +309,10 @@ fn convert_to_value(
                             });
                         } else {
                             key_spans.push(key.span);
-                            record.push(key_str, convert_to_value(val, span, original_text)?);
+                            record.push(
+                                key_str,
+                                convert_to_value(val, span, original_text, depth + 1)?,
+                            );
                         }
                     }
                     RecordItem::Spread(_, inner) => {
@@ -390,7 +408,8 @@ fn convert_to_value(
                     .iter()
                     .zip(row.into_vec())
                     .map(|(col, cell)| {
-                        convert_to_value(cell, span, original_text).map(|val| (col.clone(), val))
+                        convert_to_value(cell, span, original_text, depth + 1)
+                            .map(|val| (col.clone(), val))
                     })
                     .collect::<Result<_, _>>()?;
 

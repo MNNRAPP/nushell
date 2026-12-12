@@ -32,6 +32,8 @@ pub struct StateWorkingSet<'a> {
     pub parse_errors: Vec<ParseError>,
     pub parse_warnings: Vec<ParseWarning>,
     pub compile_errors: Vec<CompileError>,
+    /// Current depth of nested parser calls, bounded so deeply nested input cannot overflow the stack
+    pub parse_nesting_depth: usize,
 }
 
 impl<'a> StateWorkingSet<'a> {
@@ -51,6 +53,7 @@ impl<'a> StateWorkingSet<'a> {
             parse_errors: vec![],
             parse_warnings: vec![],
             compile_errors: vec![],
+            parse_nesting_depth: 0,
         }
     }
 

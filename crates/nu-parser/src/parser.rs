@@ -32,6 +32,35 @@ pub fn garbage_pipeline(working_set: &mut StateWorkingSet, spans: &[Span]) -> Pi
     Pipeline::from_vec(vec![garbage(working_set, Span::concat(spans))])
 }
 
+/// Maximum depth of nested values, expressions, patterns and types the parser will descend into.
+///
+/// The parser is recursive, so without a bound deeply nested input overflows the stack and
+/// aborts the process instead of producing a parse error.
+pub const MAX_PARSE_NESTING_DEPTH: usize = 128;
+
+/// Runs `parse` one nesting level deeper, or reports an error and returns `on_limit` when the
+/// maximum nesting depth has been reached.
+pub(crate) fn with_nesting_limit<T>(
+    working_set: &mut StateWorkingSet,
+    span: impl FnOnce() -> Span,
+    on_limit: impl FnOnce(&mut StateWorkingSet, Span) -> T,
+    parse: impl FnOnce(&mut StateWorkingSet) -> T,
+) -> T {
+    if working_set.parse_nesting_depth >= MAX_PARSE_NESTING_DEPTH {
+        let span = span();
+        working_set.error(ParseError::LabeledError(
+            "Nesting too deep".into(),
+            format!("exceeds the maximum nesting depth of {MAX_PARSE_NESTING_DEPTH}"),
+            span,
+        ));
+        return on_limit(working_set, span);
+    }
+    working_set.parse_nesting_depth += 1;
+    let result = parse(working_set);
+    working_set.parse_nesting_depth -= 1;
+    result
+}
+
 fn is_identifier_byte(b: u8) -> bool {
     b != b'.'
         && b != b'['
@@ -5227,6 +5256,19 @@ pub fn parse_value(
     span: Span,
     shape: &SyntaxShape,
 ) -> Expression {
+    with_nesting_limit(
+        working_set,
+        || span,
+        garbage,
+        |working_set| parse_value_inner(working_set, span, shape),
+    )
+}
+
+fn parse_value_inner(
+    working_set: &mut StateWorkingSet,
+    span: Span,
+    shape: &SyntaxShape,
+) -> Expression {
     trace!("parsing: value: {shape}");
 
     let bytes = working_set.get_span_contents(span);
@@ -5910,6 +5952,15 @@ pub fn parse_math_expression(
 }
 
 pub fn parse_expression(working_set: &mut StateWorkingSet, spans: &[Span]) -> Expression {
+    with_nesting_limit(
+        working_set,
+        || Span::concat(spans),
+        garbage,
+        |working_set| parse_expression_inner(working_set, spans),
+    )
+}
+
+fn parse_expression_inner(working_set: &mut StateWorkingSet, spans: &[Span]) -> Expression {
     trace!("parsing: expression");
 
     let mut pos = 0;
