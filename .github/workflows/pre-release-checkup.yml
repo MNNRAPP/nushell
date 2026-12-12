@@ -22,8 +22,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - uses: actions/checkout@v5
-      - uses: taiki-e/install-action@cargo-hack
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: taiki-e/install-action@4a62515d0164a40ba69075f10a332ccb119cd30d # cargo-hack
 
       - name: Feature power set
         run: |
