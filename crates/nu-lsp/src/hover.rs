@@ -318,4 +318,169 @@ mod hover_tests {
 
         assert!(actual.starts_with(expected_prefix));
     }
+
+    /// Hover must not treat an external command name as a help-script.
+    ///
+    /// A partly quoted name is one external command, and the characters that
+    /// were inside the quotes are kept. On Windows, hover appends that name to
+    /// `powershell.exe -Command`, which joins every following argument into one
+    /// script. These assertions fail until that name is passed as data and is
+    /// not forwarded to the platform help program unchanged.
+    #[test]
+    fn hover_partially_quoted_external_name_is_not_shell_text() {
+        let root = std::env::temp_dir().join(format!("nu-lsp-hover-inject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let log = root.join("help-args");
+        let mut path_dirs = std::env::split_paths(&old_path).collect::<Vec<_>>();
+        path_dirs.insert(0, root.clone());
+        let patched_path = std::env::join_paths(&path_dirs).expect("PATH join");
+        // SAFETY: this test is single-threaded (`--test-threads=1`) and restores
+        // PATH before returning. The language server reads PATH only when it
+        // spawns the help program during the hover request below.
+        unsafe {
+            std::env::set_var("PATH", &patched_path);
+        }
+        let _restore_path = PathRestore(old_path);
+
+        #[cfg(not(windows))]
+        {
+            let shim = format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nexit 0\n",
+                log.display()
+            );
+            let man = root.join("man");
+            std::fs::write(&man, shim).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&man).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&man, perms).unwrap();
+        }
+
+        let (client_connection, _recv) = initialize_language_server(None, None);
+        let marker = root.join("marker.txt");
+        // The semicolon is inside the quotes, so the lexer keeps one token and the
+        // external-word parser concatenates it into the command name.
+        let statement = format!(
+            ";Set-Content -LiteralPath {} -Value pwned",
+            marker.display()
+        );
+        let cases = [
+            ("double-quote", format!("x\"{statement}\"")),
+            ("single-quote", format!("x'{statement}'")),
+            ("backtick", format!("x`{statement}`")),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, source) in cases {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(&marker);
+            let script = root.join(format!("{label}.nu"));
+            std::fs::write(&script, &source).unwrap();
+            let uri = path_to_uri(&script);
+            open_unchecked(&client_connection, uri.clone());
+            let _response = send_hover_request(&client_connection, uri, 0, 0);
+
+            if marker.exists() {
+                failures.push(format!(
+                    "{label}: hover executed the external name while resolving help"
+                ));
+                continue;
+            }
+
+            #[cfg(not(windows))]
+            if let Ok(forwarded) = std::fs::read_to_string(&log) {
+                if help_name_is_shell_text(forwarded.trim()) {
+                    let executed = powershell_help_argument_executes(forwarded.trim(), &marker);
+                    failures.push(format!(
+                        "{label}: hover passed {forwarded:?} to the help program; the Windows powershell -Command argument list executes it: {executed}"
+                    ));
+                }
+            }
+        }
+
+        if windows_hover_appends_raw_external_name(include_str!("hover.rs")) {
+            failures.push(
+                "windows hover still appends the external name after powershell -Command help"
+                    .to_string(),
+            );
+        }
+
+        assert!(
+            failures.is_empty(),
+            "external hover help treats the command name as a script:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[cfg(not(windows))]
+    fn help_name_is_shell_text(name: &str) -> bool {
+        name.contains(';')
+            || name.contains('|')
+            || name.contains('&')
+            || name.contains('`')
+            || name.contains('$')
+            || name.contains('\n')
+            || name.contains('\r')
+            || name.starts_with('-')
+    }
+
+    /// True when `hover.rs` still builds `powershell -Command help <raw name>`.
+    ///
+    /// A fix passes the name as data: one `-Command` script that reads an
+    /// environment variable, or a single-quoted literal whose embedded quotes
+    /// were doubled. Concatenating the raw name into the script stays a failure.
+    fn windows_hover_appends_raw_external_name(src: &str) -> bool {
+        let Some(start) = src.find("Id::External(cmd)") else {
+            return false;
+        };
+        let rest = &src[start..];
+        let Some(end) = rest.find("markdown_hover(manpage_str)") else {
+            return false;
+        };
+        let compact: String = rest[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        compact.contains("\"help\",&cmd")
+            || compact.contains(".arg(\"help\").arg(&cmd)")
+            || compact.contains("format!(\"help{")
+            || compact.contains("format!(\"help{}\"")
+    }
+
+    /// Run the Windows hover argument list against PowerShell when it is installed.
+    ///
+    /// `powershell.exe -NoProfile -Command help <name>` joins `<name>` into the
+    /// script. Returns whether that script created `marker`.
+    #[cfg(not(windows))]
+    fn powershell_help_argument_executes(name: &str, marker: &std::path::Path) -> bool {
+        let Some(shell) = ["pwsh", "powershell", "powershell.exe"]
+            .into_iter()
+            .find(|candidate| {
+                std::process::Command::new(candidate)
+                    .arg("-NoProfile")
+                    .arg("-Command")
+                    .arg("$PSVersionTable.PSVersion.Major")
+                    .output()
+                    .map(|output| output.status.success())
+                    .unwrap_or(false)
+            })
+        else {
+            return false;
+        };
+        let _ = std::process::Command::new(shell)
+            .args(["-NoProfile", "-Command", "help", name])
+            .output();
+        marker.exists()
+    }
+
+    struct PathRestore(std::ffi::OsString);
+
+    impl Drop for PathRestore {
+        fn drop(&mut self) {
+            // SAFETY: paired with the set_var in the test that owns this guard.
+            unsafe {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+    }
 }
