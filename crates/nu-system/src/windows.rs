@@ -451,10 +451,7 @@ macro_rules! impl_RtlUserProcessParameters {
             }
             fn get_environ(&self, handle: HANDLE) -> Result<Vec<u16>, &'static str> {
                 let ptr = self.Environment;
-                unsafe {
-                    let size = get_region_size(handle, ptr as _)?;
-                    get_process_data(handle, ptr as _, size as _)
-                }
+                unsafe { get_environment_block(handle, ptr as _) }
             }
         }
     };
@@ -503,6 +500,58 @@ unsafe fn get_process_data(
     }
 
     Ok(buffer)
+}
+
+/// Upper bound on the bytes copied from another process's environment block.
+/// The environment pointer and the memory region around it are controlled by the
+/// target process, so they must never decide how much this process allocates.
+const MAX_ENVIRONMENT_BYTES: usize = 2 * 1024 * 1024;
+const ENVIRONMENT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Copies a remote environment block (NUL-separated strings ending in an empty
+/// string) without reading past its region or `MAX_ENVIRONMENT_BYTES`.
+unsafe fn get_environment_block(
+    handle: HANDLE,
+    ptr: *const c_void,
+) -> Result<Vec<u16>, &'static str> {
+    let available = unsafe { get_region_size(handle, ptr)? };
+    let limit = available.min(MAX_ENVIRONMENT_BYTES) & !1;
+
+    let mut buffer: Vec<u16> = Vec::new();
+    let mut chunk = vec![0u16; ENVIRONMENT_CHUNK_BYTES / 2];
+    let mut offset = 0;
+    while offset < limit {
+        let len = (limit - offset).min(ENVIRONMENT_CHUNK_BYTES);
+        let mut bytes_read = 0;
+        unsafe {
+            if ReadProcessMemory(
+                handle,
+                ptr.cast::<u8>().add(offset).cast(),
+                chunk.as_mut_ptr().cast(),
+                len,
+                Some(&mut bytes_read),
+            )
+            .is_err()
+                || bytes_read != len
+            {
+                return Err("Unable to read process environment");
+            }
+        }
+        let units = &chunk[..len / 2];
+        // Include the previous unit so a terminator split across chunks is found.
+        let search_start = buffer.len().saturating_sub(1);
+        buffer.extend_from_slice(units);
+        if let Some(end) = buffer[search_start..]
+            .windows(2)
+            .position(|pair| pair == [0, 0])
+        {
+            buffer.truncate(search_start + end + 2);
+            return Ok(buffer);
+        }
+        offset += len;
+    }
+
+    Err("Process environment is unterminated or exceeds the size limit")
 }
 
 unsafe fn get_region_size(handle: HANDLE, ptr: *const c_void) -> Result<usize, &'static str> {
