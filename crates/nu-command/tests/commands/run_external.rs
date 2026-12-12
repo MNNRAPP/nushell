@@ -609,3 +609,102 @@ fn error_when_command_list_empty(#[case] prefix: &str) {
         assert!(actual.err.contains("missing parameter"));
     })
 }
+
+/// Windows external launches that go through `cmd.exe /C` must not treat
+/// metacharacters in the script path, or in arguments next to a quoted path,
+/// as additional commands.
+///
+/// These tests fail while that injection is present: `m.cmd` creates
+/// `injected.txt`. They pass once the path is not executed via `cmd.exe /C`
+/// with ordinary process quoting.
+#[cfg(windows)]
+fn assert_no_windows_cmd_injection(
+    topic: &str,
+    directory: &str,
+    invocation: impl Fn(&str) -> String,
+) {
+    Playground::setup(topic, |dirs, _| {
+        let root = dirs.test().as_std_path();
+        std::fs::write(
+            root.join("m.cmd"),
+            b"@echo off\r\necho INJECTED>injected.txt\r\n",
+        )
+        .expect("failed to write marker command");
+        let script = root.join(directory).join("build.js");
+        std::fs::create_dir_all(script.parent().expect("script parent")).expect("script dir");
+        std::fs::write(&script, b"WScript.Quit(0);\r\n").expect("failed to write script");
+
+        let quoted = {
+            let text = script.display().to_string();
+            assert!(
+                !text.contains('\''),
+                "test path must not contain a single quote: {text}"
+            );
+            format!("'{text}'")
+        };
+        let nu_source = invocation(&quoted);
+        let actual = nu!(
+            cwd: dirs.test(),
+            envs: vec![(
+                "PATHEXT".to_string(),
+                ".COM;.EXE;.BAT;.CMD;.JS;.VBS;.WSF".to_string(),
+            )],
+            nu_source
+        );
+
+        assert!(
+            !root.join("injected.txt").exists(),
+            "cmd.exe ran an extra command from the external path or argument.\nnu: {nu_source}\nstdout: {}\nstderr: {}",
+            actual.out,
+            actual.err
+        );
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_external_cmd_metachar_unquoted_ampersand_in_path() {
+    assert_no_windows_cmd_injection("cmd-metachar-amp-path", "aaa&m.cmd&bbb", |quoted| {
+        format!("run-external {quoted}")
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_external_cmd_metachar_ampersand_path_from_variable() {
+    assert_no_windows_cmd_injection("cmd-metachar-amp-var", "aaa&m.cmd&bbb", |quoted| {
+        format!("let target = {quoted}; run-external $target")
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_external_cmd_metachar_ampersand_path_from_list() {
+    assert_no_windows_cmd_injection("cmd-metachar-amp-list", "aaa&m.cmd&bbb", |quoted| {
+        format!("run-external [{quoted}]")
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_external_cmd_metachar_ampersand_path_via_caret() {
+    assert_no_windows_cmd_injection("cmd-metachar-amp-caret", "aaa&m.cmd&bbb", |quoted| {
+        format!("^{quoted}")
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_external_cmd_metachar_quoted_path_with_ampersand_and_spaces() {
+    assert_no_windows_cmd_injection("cmd-metachar-spaced-amp", "aaa x&m.cmd&bbb", |quoted| {
+        format!("run-external {quoted}")
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_external_cmd_metachar_argument_after_spaced_path() {
+    assert_no_windows_cmd_injection("cmd-metachar-spaced-arg", "safe dir", |quoted| {
+        format!("run-external {quoted} 'x&m.cmd'")
+    });
+}
