@@ -194,22 +194,42 @@ impl LanguageServer {
                         re.replace_all(text, "")
                     }
                 }
-                let command_output = if cfg!(windows) {
-                    std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-Command", "help", &cmd])
-                        .output()
+                // The name comes from an untrusted document. Only plain command names are
+                // looked up, so it can't be read as an option, a path, or shell syntax.
+                fn is_plain_command_name(name: &str) -> bool {
+                    !name.is_empty()
+                        && !name.starts_with('-')
+                        && name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+                }
+                let command_output = if !is_plain_command_name(&cmd) {
+                    None
+                } else if cfg!(windows) {
+                    // PowerShell joins everything after `-Command` into one script, so the
+                    // name is passed through the environment rather than as script text.
+                    Some(
+                        std::process::Command::new("powershell.exe")
+                            .args([
+                                "-NoProfile",
+                                "-Command",
+                                "help -Name $env:NU_LSP_HOVER_EXTERNAL_NAME",
+                            ])
+                            .env("NU_LSP_HOVER_EXTERNAL_NAME", &cmd)
+                            .output(),
+                    )
                 } else {
-                    std::process::Command::new("man").arg(&cmd).output()
+                    Some(std::process::Command::new("man").arg(&cmd).output())
                 };
                 let manpage_str = match command_output {
-                    Ok(output) => nu_utils::strip_ansi_likely(
+                    Some(Ok(output)) => nu_utils::strip_ansi_likely(
                         fix_manpage_ascii_shenanigans(
                             String::from_utf8_lossy(&output.stdout).as_ref(),
                         )
                         .as_ref(),
                     )
                     .to_string(),
-                    Err(_) => format!("No command help found for {}", &cmd),
+                    _ => format!("No command help found for {}", &cmd),
                 };
                 markdown_hover(manpage_str)
             }
