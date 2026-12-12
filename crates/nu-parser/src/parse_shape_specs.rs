@@ -1,6 +1,11 @@
 #![allow(clippy::byte_char_slices)]
 
-use crate::{TokenContents, lex::lex_signature, parser::parse_value, trim_quotes};
+use crate::{
+    TokenContents,
+    lex::lex_signature,
+    parser::{parse_value, with_nesting_limit},
+    trim_quotes,
+};
 use nu_protocol::{
     DeclId, IntoSpanned, ParseError, Span, Spanned, SyntaxShape, Type, engine::StateWorkingSet,
 };
@@ -14,6 +19,19 @@ pub fn parse_type(working_set: &mut StateWorkingSet, bytes: &[u8], span: Span) -
 ///
 /// NOTE: Does not provide a mapping to every [`SyntaxShape`]
 pub fn parse_shape_name(
+    working_set: &mut StateWorkingSet,
+    bytes: &[u8],
+    span: Span,
+) -> SyntaxShape {
+    with_nesting_limit(
+        working_set,
+        || span,
+        |_, _| SyntaxShape::Any,
+        |working_set| parse_shape_name_inner(working_set, bytes, span),
+    )
+}
+
+fn parse_shape_name_inner(
     working_set: &mut StateWorkingSet,
     bytes: &[u8],
     span: Span,
